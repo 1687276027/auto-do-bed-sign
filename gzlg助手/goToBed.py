@@ -330,8 +330,13 @@ def login(session):
             raise LoginFatal('需要二次验证（密保问题）：请配置 PRINCIPAL（密保问题）和 CREDENTIAL（密保答案）', code)
 
         session.headers['vcodes'] = vcodes
+        # 前端请求二次验证时还带一个 token 头：encodePass(TAG + 毫秒时间戳)，
+        # TAG = 'lyasp'。g5116.js 的 G5116(e,t,a) 本质就是对 t 做 RSA 加密，
+        # 所以这里直接用同一个加密器生成，不需要额外 JS。
+        headers = dict(session.headers)
+        headers['token'] = ctx.call('G5116', '', 'lyasp' + str(int(time.time() * 1000)), '')
         try:
-            res = session.post(TWO_VERIFY_URL, headers=session.headers, json={
+            res = session.post(TWO_VERIFY_URL, headers=headers, json={
                 'userName': username,
                 'principal': env('PRINCIPAL'),
                 'credential': env('CREDENTIAL'),
