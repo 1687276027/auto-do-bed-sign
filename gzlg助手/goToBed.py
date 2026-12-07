@@ -1,7 +1,37 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-import base64, re, execjs, json, requests, os, sys, ddddocr
+"""
+广州理工学院 学工平台 查寝自动签到（修复版 v1.3）
+
+【本次修复的问题】
+1. 原脚本用 `if 'NOUSER' in login_response` 判断登录失败，但 login_response 是
+   {"meta": {...}, "data": {"code": "NOUSER"}}，顶层只有 meta / data 两个键，
+   永远不可能命中 —— 三个错误分支（NOUSER / PASSERROR / CODEFALSE）全是死代码。
+   真正的错误码在 data.code 里。
+2. 因为错误分支不命中，程序接着执行 response.json()['ticket']，
+   响应里没有 ticket 键，于是抛出 KeyError: 'ticket'。
+   日志里只能看到 "'ticket'"，把真正的原因（NOUSER = 账号不存在）完全掩盖了。
+3. 现在按 data.code 精确判断，并区分「可重试」与「不可重试」：
+   - 验证码识别错(CODEFALSE) / 网络抖动 → 重试（最多 5 次）
+   - 账号不存在(NOUSER) / 密码错(PASSERROR) → 立刻邮件报警并退出，
+     不再傻乎乎地空刷 5 遍验证码（反复刷验证码还容易触发风控）。
+4. 用户名会去掉首尾空白并打印掩码后的值，Secret 里多粘了空格/换行一眼就能看出来
+   （这是 NOUSER 最常见的原因）。
+5. 验证码答案改用正则提取 "a+b" 形式，不再依赖"最后一位一定是 ="。
+6. 兼容 ticket 在响应顶层或 data 里两种结构。
+7. 换取 cookie 时用 update 而不是整体覆盖，避免丢掉已建立的会话。
+"""
+import base64
+import json
+import os
+import re
+import sys
+import time
 from datetime import datetime
+
+import ddddocr
+import execjs
+import requests
 
 # 获取当前文件的目录
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -9,11 +39,88 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 project_root = os.path.dirname(current_dir)
 # 将项目根目录添加到 sys.path
 sys.path.append(project_root)
-from emailSender import send_QQ_email_plain
+from emailSender import send_QQ_email_plain  # noqa: E402
 
-with open('gzlg助手/g5116.js', 'r', encoding='utf-8') as f:
-    js = f.read()
-ctx = execjs.compile(js)
+with open(os.path.join(current_dir, 'g5116.js'), 'r', encoding='utf-8') as f:
+    ctx = execjs.compile(f.read())
+
+IDS = 'https://ids.gzist.edu.cn/lyuapServer'
+SERVICE = 'https://xsfw.gzist.edu.cn/xsfw/sys/swmzncqapp/*default/index.do'
+KAPTCHA_URL = IDS + '/kaptcha'
+TICKET_URL = IDS + '/v1/tickets'
+TWO_VERIFY_URL = IDS + '/login/twoVertify'
+SIGN_URL = 'https://xsfw.gzist.edu.cn/xsfw/sys/swmzncqapp/modules/studentCheckController/uniFormSignUp.do'
+ROLE_URL = 'https://xsfw.gzist.edu.cn/xsfw/sys/swpubapp/MobileCommon/getSelRoleConfig.do'
+
+MAX_ATTEMPTS = 5
+
+
+class LoginFatal(Exception):
+    """不可重试的失败：账号 / 密码 / 配置问题，重试没有意义"""
+
+    def __init__(self, message, code=''):
+        super().__init__(message)
+        self.code = code
+
+
+class LoginRetry(Exception):
+    """可重试的失败：验证码被拒、网络抖动、接口返回非预期内容"""
+
+
+_ocr = None
+
+
+def ocr():
+    global _ocr
+    if _ocr is None:
+        _ocr = ddddocr.DdddOcr(show_ad=False)
+    return _ocr
+
+
+def env(name):
+    """读取环境变量并去掉首尾空白（Secret 里的空格/换行是 NOUSER 的头号嫌疑）"""
+    return (os.getenv(name) or '').strip()
+
+
+def mask(value):
+    """日志里不要打印完整学号/密码，只留能核对的信息"""
+    if not value:
+        return '<空>'
+    if len(value) <= 4:
+        return f'{value[:1]}***（长度 {len(value)}）'
+    return f'{value[:4]}***{value[-2:]}（长度 {len(value)}）'
+
+
+def warn_blank(name):
+    """Secret 复制时很容易带上空格/换行，这是 NOUSER 的头号原因"""
+    raw = os.getenv(name) or ''
+    if raw != raw.strip():
+        print(f'警告：{name} 的首尾有空格/换行等空白字符，已自动去掉；建议到 Secrets 里改正')
+
+
+_EXPR = re.compile(r'(\d+)\s*([+\-*/xX×÷])\s*(\d+)')
+_FIX = {'十': '+', 'o': '0', 'O': '0', 'l': '1', 'I': '1', '三': ''}
+
+
+def solve_captcha(text):
+    t = text
+    for k, v in _FIX.items():
+        t = t.replace(k, v)
+    m = _EXPR.search(t)
+    if not m:
+        raise LoginRetry(f'验证码表达式无法解析：{text!r}')
+    a, op, b = int(m.group(1)), m.group(2), int(m.group(3))
+    if op == '+':
+        return a + b
+    if op == '-':
+        return a - b
+    if op in '*xX×':
+        return a * b
+    if op in '/÷':
+        if b == 0:
+            raise LoginRetry(f'验证码出现除零：{text!r}')
+        return a // b
+    raise LoginRetry(f'验证码运算符不认识：{op!r}（原串 {text!r}）')
 
 
 def init():
@@ -24,102 +131,146 @@ def init():
     return session
 
 
-def getCode(image):
-    ocr = ddddocr.DdddOcr(show_ad=False)
-    image_bytes = base64.b64decode(image)
-    result = ocr.classification(image_bytes)
-    result = result.replace('o', '0').replace('l', '1').replace('O', '0').replace('十', '+').replace('三', '')
-    print('验证码识别结果：' + result[:-1])
-    ans = eval(result[:-1])
-    print('计算结果：', ans)
-    return ans
+def fetch_captcha(session):
+    """取验证码，返回 (uid, 答案或 None)"""
+    try:
+        response = session.get(KAPTCHA_URL, params={'uid': ''}, timeout=30)
+    except requests.RequestException as e:
+        raise LoginRetry(f'获取验证码时网络异常：{e}')
+    if response.status_code >= 500:
+        raise LoginRetry(f'验证码接口返回 HTTP {response.status_code}')
+    try:
+        j = response.json()
+    except ValueError:
+        raise LoginRetry(f'验证码接口返回非 JSON：{response.text[:200]}')
+
+    uid = j.get('uid')
+    answer = None
+    content = j.get('content') or ''
+    if content:
+        m = re.search(r'base64,(.*)', content, re.S)
+        if not m:
+            raise LoginRetry('验证码图片不是 base64 格式')
+        raw = ocr().classification(base64.b64decode(m.group(1)))
+        print(f'验证码识别结果：{raw!r}')
+        answer = solve_captcha(raw)
+        print(f'计算结果：{answer}')
+    return uid, answer
+
+
+def ensure_code_ok(payload):
+    """按 data.code 判断结果，只负责抛错；成功/二次验证时正常返回"""
+    data = payload.get('data') or {}
+    code = data.get('code')
+    if code == 'NOUSER':
+        raise LoginFatal(
+            '账号不存在（NOUSER）：统一身份认证里查不到这个账号。'
+            '请确认 USERNAME 填的是学号、前后没有多余空格/换行，且该账号已在平台激活',
+            code,
+        )
+    if code == 'PASSERROR':
+        raise LoginFatal('密码错误（PASSERROR）：请核对 PASSWORD', code)
+    if code == 'CODEFALSE':
+        raise LoginRetry('验证码错误（CODEFALSE）：识别结果未被服务器接受')
+    if code in (None, '', 'OK', 'SUCCESS', 'TWOVERIFY'):
+        return data, code
+    # 出现了没见过的错误码：当作致命错误，把原始响应打到日志里方便排查
+    raise LoginFatal(f'登录返回未预期的错误码 {code!r}：{json.dumps(payload, ensure_ascii=False)[:300]}', str(code))
+
+
+def submit_ticket(session, data):
+    """提交登录表单，返回解析后的 JSON"""
+    try:
+        response = session.post(TICKET_URL, data=data, timeout=30)
+    except requests.RequestException as e:
+        raise LoginRetry(f'登录请求网络异常：{e}')
+    if response.status_code >= 500:
+        raise LoginRetry(f'登录接口返回 HTTP {response.status_code}：{response.text[:200]}')
+    try:
+        return response.json()
+    except ValueError:
+        raise LoginRetry(f'登录接口返回非 JSON：{response.text[:200]}')
+
+
+def pick_ticket(payload):
+    data = payload.get('data') or {}
+    return payload.get('ticket') or data.get('ticket')
 
 
 def login(session):
-    params = {'uid': ''}
-    yzm_url = 'https://ids.gzist.edu.cn/lyuapServer/kaptcha'
-    response = session.get(yzm_url, params=params)
-    uid = response.json()['uid']
+    username = env('USERNAME')
+    password = env('PASSWORD')
+    if not username:
+        raise LoginFatal('USERNAME 为空：请在仓库 Secrets 里配置学工平台学号')
+    if not password:
+        raise LoginFatal('PASSWORD 为空：请在仓库 Secrets 里配置学工平台密码')
 
-    # 检查是否存在验证码
-    yzm = None
-    if 'content' in response.json() and response.json()['content']:
-        # 存在验证码内容，尝试提取验证码
-        yzm_match = re.search('base64,(.*)', response.json()['content'])
-        if yzm_match:
-            yzm_base64 = yzm_match.group(1)
-            yzm = getCode(yzm_base64)
-            print('验证码：', yzm)
+    # 诊断输出：长度不对 / 首尾有空白，就是 NOUSER 的直接原因
+    warn_blank('USERNAME')
+    print(f'登录账号：{mask(username)}')
+    psw = ctx.call('G5116', username, password, '')
 
-    psw = ctx.call('G5116', os.getenv('USERNAME'), os.getenv('PASSWORD'), '')
+    uid, answer = fetch_captcha(session)
     data = {
-        'username': os.getenv('USERNAME'),
+        'username': username,
         'password': str(psw),
-        'service': 'https://xsfw.gzist.edu.cn/xsfw/sys/swmzncqapp/*default/index.do',
+        'service': SERVICE,
         'loginType': '',
         'id': uid,
     }
+    if answer is not None:
+        data['code'] = str(answer)
+        print('验证码：', answer)
 
-    # 只有在验证码存在时才添加code参数
-    if yzm is not None:
-        data['code'] = str(yzm)
+    payload = submit_ticket(session, data)
+    print('登录响应：', json.dumps(payload, ensure_ascii=False))
+    data_obj, code = ensure_code_ok(payload)
 
-    # 一次登陆
-    response = session.post('https://ids.gzist.edu.cn/lyuapServer/v1/tickets', data=data)
-    login_response = response.json()
-    if 'NOUSER' in login_response:
-        # logging.error('登录异常')
-        print("登录失败，响应内容：", login_response)
-        result = '账号不存在'
-        send_QQ_email_plain(result)
-        sys.exit(1)
-    elif 'PASSERROR' in login_response:
-        # logging.error('登录异常')
-        print("登录失败，响应内容：", login_response)
-        result = '密码错误'
-        send_QQ_email_plain(result)
-        sys.exit(1)
-    elif 'CODEFALSE' in login_response:
-        # logging.error('登录异常')
-        print("登录失败，响应内容：", login_response)
-        result = '验证码错误'
-        send_QQ_email_plain(result)
-        sys.exit(1)
-    else:
-        print("登录响应：", login_response)
-
-    # 判断登录是否需要二次验证
-    if 'data' in response.json() and response.json()['data']['code'] == 'TWOVERIFY':
-        # 需要二次验证
-        vcodes = response.json()['data']['uid']
+    # 需要二次验证（密保问题）
+    if code == 'TWOVERIFY':
+        vcodes = data_obj.get('uid')
+        if not vcodes:
+            raise LoginFatal('需要二次验证，但响应里没有 uid', code)
+        if not env('PRINCIPAL') or not env('CREDENTIAL'):
+            raise LoginFatal(
+                '需要二次验证：请在 Secrets 配置 PRINCIPAL（密保问题）和 CREDENTIAL（密保答案）', code
+            )
         session.headers['vcodes'] = vcodes
         json_data = {
-            'userName': str(os.getenv('USERNAME')),
-            'principal': os.getenv('PRINCIPAL'),
-            'credential': os.getenv('CREDENTIAL'),
+            'userName': username,
+            'principal': env('PRINCIPAL'),
+            'credential': env('CREDENTIAL'),
             'type': '2',
-            'service': 'https://xsfw.gzist.edu.cn/xsfw/sys/swmzncqapp/*default/index.do',
+            'service': SERVICE,
             'loginType': '',
             'isCommonIP': '',
         }
-        res = session.post('https://ids.gzist.edu.cn/lyuapServer/login/twoVertify', headers=session.headers,
-                           json=json_data)
-        print("二次验证响应：", res.json())
-        # 二次登陆
-        response = session.post('https://ids.gzist.edu.cn/lyuapServer/v1/tickets', data=data)
-        return response.json()['ticket']
-    # 登录成功
-    else:
-        # logging.log(logging.INFO, '登录成功')
-        return response.json()['ticket']
+        try:
+            res = session.post(TWO_VERIFY_URL, headers=session.headers, json=json_data, timeout=30)
+            print('二次验证响应：', res.text[:300])
+        except requests.RequestException as e:
+            raise LoginRetry(f'二次验证请求失败：{e}')
+
+        payload = submit_ticket(session, data)
+        print('二次登录响应：', json.dumps(payload, ensure_ascii=False))
+        ensure_code_ok(payload)
+
+    ticket = pick_ticket(payload)
+    if not ticket:
+        raise LoginFatal(f'登录响应里没有 ticket：{json.dumps(payload, ensure_ascii=False)[:300]}')
+    return ticket
 
 
 def UpdateCookie(session, ticket):
     params = {'ticket': ticket}
-    response = session.get(
-        'https://xsfw.gzist.edu.cn/xsfw/sys/swmzncqapp/*default/index.do',
-        params=params)
-    session.cookies = response.cookies
+    try:
+        response = session.get(SERVICE, params=params, timeout=30)
+    except requests.RequestException as e:
+        raise LoginRetry(f'用 ticket 换 cookie 时网络异常：{e}')
+    # 用 update 合并，不要整体覆盖已有 cookie
+    session.cookies.update(response.cookies)
+    if not response.cookies:
+        print(f'警告：换 cookie 的响应没有 Set-Cookie（HTTP {response.status_code}），ticket 可能已失效')
 
 
 def doWork(session):
@@ -127,12 +278,10 @@ def doWork(session):
         'data': '{"APPID":"5405362541914944","APPNAME":"swmzncqapp"}'
     }
 
-    response = session.post(
-        'https://xsfw.gzist.edu.cn/xsfw/sys/swpubapp/MobileCommon/getSelRoleConfig.do',
-        cookies=session.cookies,
-        data=data,
-    )
+    response = session.post(ROLE_URL, cookies=session.cookies, data=data, timeout=30)
     _WEU = response.cookies.get('_WEU')
+    if not _WEU:
+        print(f'警告：没拿到 _WEU（HTTP {response.status_code}），签到大概率会失败')
     cookies = {
         '_WEU': _WEU
     }
@@ -142,32 +291,32 @@ def doWork(session):
     data_hz = {
         'data': '{"SFFWN":"1","DDDM":"b2c1441606da4efbb9fe5b2b89226396","DDMC":"广州理工学院(博罗校区)","QDJD":114.08675193786623,"QDWD":23.186742693715477,"RWBH":"16FC8C91BCDDEC67E0630717000A97E1","QDPL":"2"}',
     }
-    # logging.log(logging.INFO, '开始签到任务')
-    if int(os.getenv('USERNAME')[:4]) >= datetime.now().year:
+
+    # 学号前 4 位是入学年份，决定博罗 / 白云校区
+    try:
+        enroll_year = int(env('USERNAME')[:4])
+    except ValueError:
+        raise LoginFatal(f'学号前 4 位不是年份，无法判断校区：{env("USERNAME")!r}')
+
+    if enroll_year >= datetime.now().year:
         print('定位hz')
-        response = session.post(
-            'https://xsfw.gzist.edu.cn/xsfw/sys/swmzncqapp/modules/studentCheckController/uniFormSignUp.do',
-            cookies=cookies,
-            data=data_hz,
-        )
+        body = data_hz
     else:
         print('定位by')
-        response = session.post(
-            'https://xsfw.gzist.edu.cn/xsfw/sys/swmzncqapp/modules/studentCheckController/uniFormSignUp.do',
-            cookies=cookies,
-            data=data_by,
-        )
-    global result
+        body = data_by
+
+    response = session.post(SIGN_URL, cookies=cookies, data=body, timeout=30)
     try:
         result = response.json()['msg']
         print('签到结果: ' + result)
         return result
     except json.JSONDecodeError as e:
         print(f'签到异常: JSON解析错误 - {e}')
-        print(f'服务器响应内容: {response.text if response.text else "空响应"}')
+        print(f'服务器响应内容: {response.text[:500] if response.text else "空响应"}')
         return '查寝失败'
     except Exception as e:
         print(f'签到异常: {e}')
+        print(f'服务器响应内容: {response.text[:500] if response.text else "空响应"}')
         return '查寝失败'
 
 
@@ -175,21 +324,40 @@ def main():
     session = init()
     ticket = login(session)
     UpdateCookie(session, ticket)
-    res = doWork(session)
-    send_QQ_email_plain(res)
+    return doWork(session)
 
 
 if __name__ == '__main__':
-    max_attempts = 5
     attempt = 0
-    while attempt < max_attempts:
+    last_error = ''
+    while attempt < MAX_ATTEMPTS:
         try:
-            main()
-            print("执行成功！")
-            break
+            result = main()
+            print('执行成功！')
+            send_QQ_email_plain(result)
+            sys.exit(0 if '失败' not in result else 1)
+
+        except LoginFatal as e:
+            # 账号/密码/配置问题：重试也是同样的结果，直接报警退出
+            print(f'[致命错误·不再重试] {e}')
+            send_QQ_email_plain(f'登录失败，无需重试：{e}')
+            sys.exit(1)
+
+        except LoginRetry as e:
+            attempt += 1
+            last_error = str(e)
+            print(f'尝试 {attempt} 次失败（可重试）：{e}')
+            if attempt < MAX_ATTEMPTS:
+                time.sleep(3 * attempt)
+
         except Exception as e:
             attempt += 1
-            print(f"尝试 {attempt} 次失败，错误信息：{e}")
-            if attempt == max_attempts:
-                send_QQ_email_plain(f'连续' + str(max_attempts) + '次执行失败！请手动查寝！')
-                print("已达最大尝试次数，程序结束。")
+            last_error = f'{type(e).__name__}: {e}'
+            print(f'尝试 {attempt} 次失败，错误信息：{last_error}')
+            if attempt < MAX_ATTEMPTS:
+                time.sleep(3 * attempt)
+
+    print(f'连续 {MAX_ATTEMPTS} 次执行失败，最后一次原因：{last_error}')
+    send_QQ_email_plain(f'连续{MAX_ATTEMPTS}次执行失败！请手动查寝！最后一次原因：{last_error}')
+    print("已达最大尝试次数，程序结束。")
+    sys.exit(1)
