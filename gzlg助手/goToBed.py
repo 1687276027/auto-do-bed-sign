@@ -308,20 +308,23 @@ def login(session):
         vtype, phone = parse_two_verify(data_obj)
         if phone:
             print(f'二次验证手机号：{redact(phone)}')
-        # 允许用环境变量强制指定（万一服务器类型映射和预期不同）
-        vtype = env('TWO_VERIFY_TYPE') or vtype
 
-        if vtype == '1':
+        forced = env('TWO_VERIFY_TYPE')
+        if forced:
+            # 强制指定时不看服务器报告的类型，直接用密保方式去试，便于确认类型映射
+            print(f'已按 TWO_VERIFY_TYPE={forced} 强制指定验证方式（服务器报告 twoVerifyType={vtype or "未知"}）')
+            vtype = forced
+        elif vtype == '1':
             raise LoginFatal(
                 '账号开启了「手机短信」二次验证（twoVerifyType=1），需要人工输入短信验证码，脚本无法自动完成。'
                 '解决办法任选其一：'
-                '① 到 学工系统 → 安全中心 把二次验证方式改为「密保问题」，'
+                '① 到 统一身份认证平台(ids.gzist.edu.cn) 个人中心 → 安全设置，把二次验证方式改为「密保问题」，'
                 '再把密保问题和答案分别配置到 Secrets 的 PRINCIPAL / CREDENTIAL；'
                 '② 直接关闭二次验证；'
-                '③ 若确认服务器实际接受密保方式，可加环境变量 TWO_VERIFY_TYPE=2 强制走密保。',
+                '③ 若怀疑类型映射相反，可建仓库变量 TWO_VERIFY_TYPE=1 或 2 强制尝试密保。',
                 code,
             )
-        if vtype not in ('', '2'):
+        if vtype not in ('1', '2'):
             raise LoginFatal(f'不认识的二次验证方式 twoVerifyType={vtype!r}：{redact(payload)}', code)
         if not env('PRINCIPAL') or not env('CREDENTIAL'):
             raise LoginFatal('需要二次验证（密保问题）：请配置 PRINCIPAL（密保问题）和 CREDENTIAL（密保答案）', code)
@@ -332,7 +335,7 @@ def login(session):
                 'userName': username,
                 'principal': env('PRINCIPAL'),
                 'credential': env('CREDENTIAL'),
-                'type': '2',
+                'type': vtype,
                 'service': SERVICE,
                 'loginType': '',
                 'isCommonIP': '',
