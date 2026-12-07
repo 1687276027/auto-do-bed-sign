@@ -35,6 +35,9 @@ jobs:
           # 可选：用自己的发件邮箱，不配则沿用脚本内置的默认账号
           MAIL_USER: ${{ secrets.MAIL_USER }}
           MAIL_PASS: ${{ secrets.MAIL_PASS }}
+          # 可选：强制指定二次验证方式（1=手机短信 2=密保问题）。
+          # 在 Settings → Variables 里建一个同名变量即可生效，不用改代码。
+          TWO_VERIFY_TYPE: ${{ vars.TWO_VERIFY_TYPE }}
         # 注意：原来的 `python xxx.py || echo "..."` 会把失败吞掉，
         # 让 Actions 显示绿色成功，出错了也看不出来。这里改成失败就红。
         run: python "gzlg助手/goToBed.py"
