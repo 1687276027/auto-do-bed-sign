@@ -104,6 +104,12 @@ def warn_blank(name):
         print(f'警告：{name} 的首尾有空格/换行等空白字符，已自动去掉；建议到 Secrets 里改正')
 
 
+def redact(obj):
+    """日志里把 11 位手机号打码 —— 仓库是公开的，Actions 日志谁都能看"""
+    text = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
+    return re.sub(r'1[3-9]\d{9}', lambda m: m.group(0)[:3] + '****' + m.group(0)[-4:], text)
+
+
 _ocr = None
 
 
@@ -227,7 +233,7 @@ def ensure_code_ok(payload):
         raise LoginRetry('验证码错误（CODEFALSE）：识别结果未被服务器接受')
     if code in (None, '', 'OK', 'SUCCESS', 'TWOVERIFY'):
         return data, code
-    raise LoginFatal(f'登录返回未预期的错误码 {code!r}：{json.dumps(payload, ensure_ascii=False)[:300]}', str(code))
+    raise LoginFatal(f'登录返回未预期的错误码 {code!r}：{redact(payload)[:300]}', str(code))
 
 
 def submit_ticket(session, data):
@@ -246,6 +252,24 @@ def submit_ticket(session, data):
 def pick_ticket(payload):
     data = payload.get('data') or {}
     return payload.get('ticket') or data.get('ticket')
+
+
+def parse_two_verify(data_obj):
+    """解析二次验证信息。响应形如：
+    {"code":"TWOVERIFY","uid":"...","data":"{\\"phone\\":\\"157...\\",\\"twoVerifyType\\":\\"1\\"}"}
+    twoVerifyType：1=手机短信（需人工输码，无法自动），2=密保问题（可用 PRINCIPAL/CREDENTIAL）
+    返回 (twoVerifyType, phone)
+    """
+    raw = data_obj.get('data')
+    info = {}
+    if isinstance(raw, str):
+        try:
+            info = json.loads(raw)
+        except ValueError:
+            info = {}
+    elif isinstance(raw, dict):
+        info = raw
+    return str(info.get('twoVerifyType') or ''), str(info.get('phone') or '')
 
 
 def login(session):
@@ -273,16 +297,35 @@ def login(session):
         print('验证码：', answer)
 
     payload = submit_ticket(session, data)
-    print('登录响应：', json.dumps(payload, ensure_ascii=False))
+    print('登录响应：', redact(payload))
     data_obj, code = ensure_code_ok(payload)
 
-    # 需要二次验证（密保问题）
     if code == 'TWOVERIFY':
         vcodes = data_obj.get('uid')
         if not vcodes:
             raise LoginFatal('需要二次验证，但响应里没有 uid', code)
+
+        vtype, phone = parse_two_verify(data_obj)
+        if phone:
+            print(f'二次验证手机号：{redact(phone)}')
+        # 允许用环境变量强制指定（万一服务器类型映射和预期不同）
+        vtype = env('TWO_VERIFY_TYPE') or vtype
+
+        if vtype == '1':
+            raise LoginFatal(
+                '账号开启了「手机短信」二次验证（twoVerifyType=1），需要人工输入短信验证码，脚本无法自动完成。'
+                '解决办法任选其一：'
+                '① 到 学工系统 → 安全中心 把二次验证方式改为「密保问题」，'
+                '再把密保问题和答案分别配置到 Secrets 的 PRINCIPAL / CREDENTIAL；'
+                '② 直接关闭二次验证；'
+                '③ 若确认服务器实际接受密保方式，可加环境变量 TWO_VERIFY_TYPE=2 强制走密保。',
+                code,
+            )
+        if vtype not in ('', '2'):
+            raise LoginFatal(f'不认识的二次验证方式 twoVerifyType={vtype!r}：{redact(payload)}', code)
         if not env('PRINCIPAL') or not env('CREDENTIAL'):
-            raise LoginFatal('需要二次验证：请配置 PRINCIPAL（密保问题）和 CREDENTIAL（密保答案）', code)
+            raise LoginFatal('需要二次验证（密保问题）：请配置 PRINCIPAL（密保问题）和 CREDENTIAL（密保答案）', code)
+
         session.headers['vcodes'] = vcodes
         try:
             res = session.post(TWO_VERIFY_URL, headers=session.headers, json={
@@ -294,17 +337,17 @@ def login(session):
                 'loginType': '',
                 'isCommonIP': '',
             }, timeout=30)
-            print('二次验证响应：', res.text[:300])
+            print('二次验证响应：', redact(res.text[:300]))
         except requests.RequestException as e:
             raise LoginRetry(f'二次验证请求失败：{e}')
 
         payload = submit_ticket(session, data)
-        print('二次登录响应：', json.dumps(payload, ensure_ascii=False))
+        print('二次登录响应：', redact(payload))
         ensure_code_ok(payload)
 
     ticket = pick_ticket(payload)
     if not ticket:
-        raise LoginFatal(f'登录响应里没有 ticket：{json.dumps(payload, ensure_ascii=False)[:300]}')
+        raise LoginFatal(f'登录响应里没有 ticket：{redact(payload)[:300]}')
     return ticket
 
 
