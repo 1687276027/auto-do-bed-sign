@@ -341,9 +341,29 @@ def login(session):
         except requests.RequestException as e:
             raise LoginRetry(f'二次验证请求失败：{e}')
 
+        # 服务器明确拒绝时立刻报出它的原话，别等到后面"没有 ticket"才发现
+        try:
+            vres = res.json()
+        except ValueError:
+            vres = None
+        if isinstance(vres, dict) and not (vres.get('meta') or {}).get('success', False):
+            reason = (vres.get('meta') or {}).get('message') or redact(res.text[:200])
+            raise LoginFatal(
+                f'密保验证被拒绝：{reason}。'
+                '若是「请选择正确的验证方式」，说明账号只允许手机短信验证；'
+                '若是答案错误，请核对 CREDENTIAL（密保答案）与 PRINCIPAL（密保问题）',
+                code,
+            )
+
         payload = submit_ticket(session, data)
         print('二次登录响应：', redact(payload))
-        ensure_code_ok(payload)
+        data_obj, code = ensure_code_ok(payload)
+        if code == 'TWOVERIFY':
+            raise LoginFatal(
+                '二次验证提交后仍要求验证：密保未能通过，或账号当前只允许手机短信验证。'
+                '请到 安全中心 确认二次验证方式已切为「密保问题」并已设置问题/答案',
+                code,
+            )
 
     ticket = pick_ticket(payload)
     if not ticket:
