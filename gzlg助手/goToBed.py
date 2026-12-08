@@ -153,6 +153,10 @@ def get_beijing_time():
     return datetime.now(pytz.utc).astimezone(beijing_zone).strftime('%Y-%m-%d %A %H:%M')
 
 
+def beijing_now():
+    return datetime.now(pytz.utc).astimezone(pytz.timezone('Asia/Shanghai'))
+
+
 def send_QQ_email_plain(content):
     """发信失败只打印提示，绝不抛出异常影响签到流程"""
     sender = user = env('MAIL_USER') or MAIL_USER_DEFAULT
@@ -492,6 +496,15 @@ def main():
     else:
         ticket = login(session)
         UpdateCookie(session, ticket)
+
+    # 定时任务每 2 小时跑一次，只有目标小时才真正签到，其余时间只探活保活
+    sign_hour = env('SIGN_HOUR')
+    now = beijing_now()
+    if sign_hour and str(now.hour) != sign_hour:
+        fetch_role_config(session)
+        msg = f'会话有效（北京时间 {now:%H:%M}，非签到时段，仅保活）'
+        print(msg)
+        return msg
     return doWork(session)
 
 
