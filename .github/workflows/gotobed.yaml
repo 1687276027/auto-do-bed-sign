@@ -1,17 +1,26 @@
 name: gotobed
 
-# 测试时把 workflow_dispatch 保留，手动点 Run workflow 即可
+# 两种触发方式：
+#   1) workflow_dispatch（手动 / 由外部定时器调用）—— mode=sign 真签到，mode=keepalive 只探活
+#   2) schedule —— 只做保活，不签到（GitHub 的 cron 经常延迟 10 分钟到数小时，靠不住）
 on:
-  workflow_dispatch:            # 允许手动触发
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'sign=真签到 / keepalive=只探活保活'
+        required: false
+        default: 'sign'
+        type: choice
+        options:
+          - sign
+          - keepalive
   schedule:
-    # 每 2 小时跑一次：平时只探活给 _WEU 保活，SIGN_HOUR 指定的那个小时才真正签到
-    # 注意 GitHub 的 cron 用 UTC：'10 */2 * * *' = 每小时 10 分，24 小时都覆盖
-    - cron: '10 */2 * * *'
+    - cron: '10 */2 * * *'      # 每 2 小时一次，纯保活
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15          # 卡住时不要占用 6 小时额度
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4
@@ -42,9 +51,9 @@ jobs:
           MAIL_PASS: ${{ secrets.MAIL_PASS }}
           # 可选：强制指定二次验证方式（1=手机短信 2=密保问题）。
           TWO_VERIFY_TYPE: ${{ vars.TWO_VERIFY_TYPE }}
-          # 设为 1 时只验证会话、不提交签到（用于联调）
-          DRY_RUN: ${{ vars.DRY_RUN }}
-          # 真正签到的北京小时（0-23）。不配则每次运行都签到。
+          # 定时任务只保活；手动触发时按 mode 决定是否真签到
+          DRY_RUN: ${{ inputs.mode == 'keepalive' && '1' || (github.event_name == 'schedule' && '1' || '') }}
+          # 手动触发不受"签到小时"限制，所以这里只在定时任务里生效（且定时任务已经 DRY_RUN）
           SIGN_HOUR: ${{ vars.SIGN_HOUR }}
         # 注意：原来的 `python xxx.py || echo "..."` 会把失败吞掉，
         # 让 Actions 显示绿色成功，出错了也看不出来。这里改成失败就红。
