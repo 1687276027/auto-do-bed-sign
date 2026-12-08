@@ -6,13 +6,15 @@
 【本文件可独立运行，不再需要 emailSender.py】
 
 需要配置的环境变量（GitHub Secrets）：
-  USERNAME        学号（必需）
-  PASSWORD        学工平台密码（必需）
+  WEU             学工系统 _WEU 会话（推荐！有它就不走登录、不碰验证码和二次验证）
+  USERNAME        学号（WEU 缺失或失效时才走密码登录）
+  PASSWORD        学工平台密码
   EMAIL_ADDRESS   收件邮箱（可选，不填则不发邮件）
-  PRINCIPAL       密保问题（仅二次验证时需要）
-  CREDENTIAL      密保答案（仅二次验证时需要）
+  PRINCIPAL       密保问题（仅二次验证走密保时需要）
+  CREDENTIAL      密保答案
   MAIL_USER       发件邮箱（可选，默认用下面 MAIL_USER_DEFAULT）
   MAIL_PASS       发件邮箱授权码（可选，不填则不发邮件）
+  DRY_RUN         设为 1 时只验证会话、不提交签到
 
 【相对原脚本修复了什么】
 1. 原脚本 `if 'NOUSER' in login_response` 判断层级错误：响应是
@@ -390,17 +392,55 @@ def UpdateCookie(session, ticket):
 
 
 # ------------------------------ 签到 ------------------------------
+CURRENT_WEU = ''   # 运行期保存最新的 _WEU（服务端每次都会下发新的）
+
+
+def fetch_role_config(session):
+    """探活并取最新 _WEU。code 非 0 或返回登录页都视为会话失效。"""
+    global CURRENT_WEU
+    use_weu = CURRENT_WEU or env('WEU')
+    try:
+        response = session.post(
+            ROLE_URL,
+            cookies={'_WEU': use_weu},
+            data={'data': '{"APPID":"5405362541914944","APPNAME":"swmzncqapp"}'},
+            timeout=30,
+        )
+    except requests.RequestException as e:
+        raise LoginRetry(f'取角色配置时网络异常：{e}')
+
+    text = response.text or ''
+    if text.lstrip().startswith('<') or 'cas' in text[:200].lower():
+        # 被网关重定向到统一认证登录页 = 会话已失效
+        raise LoginFatal(
+            '_WEU 会话已失效（请求被重定向到统一认证登录页）。'
+            '请重新在浏览器登录学工系统，从开发者工具 Application → Cookie → xsfw.gzist.edu.cn '
+            '复制最新的 _WEU 值，更新到仓库 Secrets 里的 WEU',
+        )
+    try:
+        payload = response.json()
+    except ValueError:
+        raise LoginRetry(f'取角色配置返回非 JSON（HTTP {response.status_code}）：{text[:200]}')
+
+    if str(payload.get('code')) != '0':
+        raise LoginFatal(
+            f'学工系统会话已失效：{payload.get("msg")!r}。请更新 Secrets 里的 WEU',
+        )
+    _WEU = response.cookies.get('_WEU') or use_weu
+    CURRENT_WEU = _WEU
+    return payload, _WEU
+
+
 def doWork(session):
-    response = session.post(
-        ROLE_URL,
-        cookies=session.cookies,
-        data={'data': '{"APPID":"5405362541914944","APPNAME":"swmzncqapp"}'},
-        timeout=30,
-    )
-    _WEU = response.cookies.get('_WEU')
+    payload, _WEU = fetch_role_config(session)
+    print('角色配置：', payload.get('data'))
     if not _WEU:
-        print(f'警告：没拿到 _WEU（HTTP {response.status_code}），签到大概率会失败')
+        print('警告：没拿到 _WEU，签到大概率会失败')
     cookies = {'_WEU': _WEU}
+
+    if env('DRY_RUN') == '1':
+        print('[DRY_RUN] 会话有效，跳过签到提交（未写入学校系统）')
+        return '会话有效（DRY_RUN 未签到）'
 
     data_by = {
         'data': '{"SFFWN":"1","DDDM":"134D3343A40D51AFE0630717000A7549","DDMC":"广州理工学院白云区",'
@@ -442,9 +482,16 @@ def doWork(session):
 
 
 def main():
+    global CURRENT_WEU
     session = init()
-    ticket = login(session)
-    UpdateCookie(session, ticket)
+    saved_weu = env('WEU')
+    if saved_weu:
+        # 有 _WEU 就直接用学工系统会话，完全跳过密码登录 / 验证码 / 二次验证
+        print(f'使用已保存的 _WEU 会话（长度 {len(saved_weu)}），跳过登录与二次验证')
+        CURRENT_WEU = saved_weu
+    else:
+        ticket = login(session)
+        UpdateCookie(session, ticket)
     return doWork(session)
 
 
