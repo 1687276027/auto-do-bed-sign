@@ -3,8 +3,10 @@ name: gotobed
 # 测试时把 workflow_dispatch 保留，手动点 Run workflow 即可
 on:
   workflow_dispatch:            # 允许手动触发
-  schedule:                     # 北京时间每天 20:10（UTC 12:10）
-    - cron: '10 12 * * *'
+  schedule:
+    # 每 2 小时跑一次：平时只探活给 _WEU 保活，SIGN_HOUR 指定的那个小时才真正签到
+    # 注意 GitHub 的 cron 用 UTC：'10 */2 * * *' = 每小时 10 分，24 小时都覆盖
+    - cron: '10 */2 * * *'
 
 jobs:
   build:
@@ -42,6 +44,8 @@ jobs:
           TWO_VERIFY_TYPE: ${{ vars.TWO_VERIFY_TYPE }}
           # 设为 1 时只验证会话、不提交签到（用于联调）
           DRY_RUN: ${{ vars.DRY_RUN }}
+          # 真正签到的北京小时（0-23）。不配则每次运行都签到。
+          SIGN_HOUR: ${{ vars.SIGN_HOUR }}
         # 注意：原来的 `python xxx.py || echo "..."` 会把失败吞掉，
         # 让 Actions 显示绿色成功，出错了也看不出来。这里改成失败就红。
         run: python "gzlg助手/goToBed.py"
